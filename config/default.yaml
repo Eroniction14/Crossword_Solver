@@ -8,7 +8,6 @@
 # --- Retrieval ---
 retrieval:
   index_dir: "data/indexes/v2"          # Active index (1M clues, fits in 8GB RAM)
-  index_dir_full: "data/indexes/v1"     # Full index (6.4M clues, needs 16GB+ RAM)
   model_name: "models/sentence_transformer"  # Local model path (run scripts/download_model.py first)
   model_name_hf: "all-MiniLM-L6-v2"    # HuggingFace model ID (fallback)
   top_k: 50                             # Number of candidates to retrieve per clue

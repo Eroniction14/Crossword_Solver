@@ -124,6 +124,10 @@ python scripts/preprocess_data.py    # cleaning and dedup → data/processed
 python scripts/build_index.py     # 1M FAISS index → data/indexes/v2 (~25 min on CPU)
 ```
 
+> **Known setup gap:** `scripts/build_index.py` reads `data/indexes/v1/metadata.json`,
+> which the current pipeline no longer creates. Building the index from a fresh clone
+> will fail at that step until the script is switched to read `data/processed/` instead.
+
 ### Running the Solver (CLI)
 
 ```bash
@@ -233,7 +237,7 @@ Crossword_Solver/
 python -m pytest tests/ -v
 ```
 
-The 36 unit tests cover preprocessing, puzzle structures, grid analysis, puzzle loading, belief propagation, and answer verification. The retrieval and Claude stages are exercised by the CLI and batch scripts rather than unit tests.
+The 41 tests cover preprocessing, puzzle structures, grid analysis, puzzle loading, belief propagation, and answer verification. `tests/test_agent.py` runs the full solve loop with fake retrieval and a fake Claude, so it needs no API key, index, or model. It checks stopping, crossing-letter re-queries, fatal API errors, and that the answer key never influences solving.
 
 ## Limitations
 

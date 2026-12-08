@@ -9,6 +9,10 @@ Run from project root:
 """
 
 import sys
+
+# Print UTF-8 even when output is piped or redirected (the grid uses block characters)
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

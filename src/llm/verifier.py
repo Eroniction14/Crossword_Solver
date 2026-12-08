@@ -42,7 +42,7 @@ class SemanticVerifier:
         self.confidence_threshold = confidence_threshold
         self.last_error = None
 
-    def verify_solution(self, puzzle, solution, max_workers=10):
+    def verify_solution(self, puzzle, solution, max_workers=10, retrieval_results=None):
         """Verify all answers in a solution.
 
         Args:
@@ -57,7 +57,7 @@ class SemanticVerifier:
             'error' (why checks failed, if a whole-run error occurred).
         """
         self.last_error = None
-        slot_scores, unchecked = self._score_all(puzzle, solution, max_workers)
+        slot_scores, unchecked = self._score_all(puzzle, solution, max_workers, retrieval_results)
 
         verified = []
         flagged = []
@@ -85,7 +85,7 @@ class SemanticVerifier:
             "error": self.last_error,
         }
 
-    def _score_all(self, puzzle, solution, max_workers):
+    def _score_all(self, puzzle, solution, max_workers, retrieval_results=None):
         """Score all clue-answer pairs, using available methods.
 
         Returns:
@@ -97,7 +97,7 @@ class SemanticVerifier:
 
         # Method 1: Retrieval-based scoring (fast, no API cost)
         if self.retriever:
-            scores.update(self._retrieval_scores(puzzle, solution))
+            scores.update(self._retrieval_scores(puzzle, solution, retrieval_results))
 
         # Method 2: LLM-based scoring (accurate, costs API calls)
         if self.llm:
@@ -115,7 +115,7 @@ class SemanticVerifier:
 
         return scores, unchecked
 
-    def _retrieval_scores(self, puzzle, solution):
+    def _retrieval_scores(self, puzzle, solution, retrieval_results=None):
         """Score answers by checking if they appear in retrieval results.
 
         A high retrieval score means the answer is commonly associated
@@ -128,12 +128,16 @@ class SemanticVerifier:
             if not slot:
                 continue
 
-            # Search for the clue and see if this answer appears
-            results = self.retriever.get_candidates(
-                clue=slot.clue,
-                answer_length=len(answer),
-                top_k=50,
-            )
+            # Reuse the solver's retrieval results when available,
+            # instead of searching FAISS again for every clue.
+            if retrieval_results and slot_id in retrieval_results:
+                results = retrieval_results[slot_id]
+            else:
+                results = self.retriever.get_candidates(
+                    clue=slot.clue,
+                    answer_length=len(answer),
+                    top_k=50,
+                )
 
             # Check if answer is in results and at what rank
             scores[slot_id] = 0.0

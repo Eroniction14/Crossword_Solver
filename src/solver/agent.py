@@ -86,6 +86,7 @@ class CrosswordAgent:
         self.max_passes = max_passes
         self.log = []
         self.analyses = {}
+        self.retrieval_results = {}  # reused by verification
 
         # Settings from config/default.yaml (previously hardcoded)
         self.top_k = _setting("retrieval", "top_k", 50)
@@ -269,6 +270,7 @@ class CrosswordAgent:
                 self._slot_update(slot_id, top, "retrieval")
 
         self._result(f"Retrieval done in {time.time()-t0:.1f}s")
+        self.retrieval_results = retrieval_results
 
         # Upgrade low-confidence retrieval-only slots to also use LLM
         upgraded = 0
@@ -547,11 +549,14 @@ class CrosswordAgent:
 
         # Verify solution
         self._think("Running semantic verification...")
+        t_verify = time.time()
         verify_result = self.verifier.verify_solution(
-            self.puzzle, solution, max_workers=10
+            self.puzzle, solution, max_workers=10,
+            retrieval_results=self.retrieval_results,
         )
         self._result(f"Verified: {len(verify_result['verified'])}/{verify_result['total']} answers, "
-                    f"{verify_result['flagged_count']} flagged")
+                    f"{verify_result['flagged_count']} flagged "
+                    f"in {time.time() - t_verify:.1f}s")
 
         if verify_result["flagged"]:
             details = self.verifier.get_flagged_details(
