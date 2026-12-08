@@ -10,9 +10,21 @@ Two verification strategies:
     1. LLM verification — asks Claude to score clue-answer pairs
     2. Retrieval verification — checks if the answer appears in
        retrieval results for the clue
+
+If Claude can't be reached for an answer (bad key, no credits, network
+or rate-limit failure, or an unreadable reply), that answer is reported
+as unchecked instead of being given a default passing score.
+Verification never raises: the solve has already finished, so a failure
+here is reported, not allowed to discard the solution.
 """
 
+import re
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import anthropic
+
+_SCORE_RE = re.compile(r"\d*\.?\d+")
 
 
 class SemanticVerifier:
@@ -28,6 +40,7 @@ class SemanticVerifier:
         self.llm = llm
         self.retriever = retriever
         self.confidence_threshold = confidence_threshold
+        self.last_error = None
 
     def verify_solution(self, puzzle, solution, max_workers=10):
         """Verify all answers in a solution.
@@ -38,53 +51,69 @@ class SemanticVerifier:
             max_workers: Parallel verification threads.
 
         Returns:
-            Dict with 'verified' (list of verified slots),
-            'flagged' (list of suspicious slots), and
-            'scores' (dict of slot_id to score).
+            Dict with 'verified' (slots that passed), 'flagged' (slots that
+            scored low), 'unchecked' (slots Claude couldn't score),
+            'scores', 'total', 'flagged_count', 'unchecked_count', and
+            'error' (why checks failed, if a whole-run error occurred).
         """
-        scores = {}
-        flagged = []
+        self.last_error = None
+        slot_scores, unchecked = self._score_all(puzzle, solution, max_workers)
+
         verified = []
-
-        # Score each answer
-        slot_scores = self._score_all(puzzle, solution, max_workers)
-
+        flagged = []
         for slot_id, score in slot_scores.items():
-            scores[slot_id] = score
+            if slot_id in unchecked:
+                continue
             if score >= self.confidence_threshold:
                 verified.append(slot_id)
             else:
                 flagged.append(slot_id)
 
+        if unchecked:
+            reason = f" ({self.last_error})" if self.last_error else ""
+            print(f"  [WARN ] Verification incomplete: {len(unchecked)} answer(s) "
+                  f"could not be checked by Claude{reason}")
+
         return {
             "verified": verified,
             "flagged": flagged,
-            "scores": scores,
-            "total": len(scores),
+            "unchecked": sorted(unchecked),
+            "scores": slot_scores,
+            "total": len(slot_scores),
             "flagged_count": len(flagged),
+            "unchecked_count": len(unchecked),
+            "error": self.last_error,
         }
 
     def _score_all(self, puzzle, solution, max_workers):
-        """Score all clue-answer pairs, using available methods."""
+        """Score all clue-answer pairs, using available methods.
+
+        Returns:
+            (scores, unchecked): scores maps slot_id to a combined score;
+            unchecked is the set of slots Claude could not score.
+        """
         scores = {}
+        unchecked = set()
 
         # Method 1: Retrieval-based scoring (fast, no API cost)
         if self.retriever:
-            retrieval_scores = self._retrieval_scores(puzzle, solution)
-            for slot_id, score in retrieval_scores.items():
-                scores[slot_id] = score
+            scores.update(self._retrieval_scores(puzzle, solution))
 
         # Method 2: LLM-based scoring (accurate, costs API calls)
         if self.llm:
             llm_scores = self._llm_scores(puzzle, solution, max_workers)
             for slot_id, score in llm_scores.items():
+                if score is None:
+                    unchecked.add(slot_id)
+                    scores.setdefault(slot_id, 0.0)
+                    continue
                 # Combine with retrieval score if both available
                 if slot_id in scores:
                     scores[slot_id] = (scores[slot_id] + score) / 2
                 else:
                     scores[slot_id] = score
 
-        return scores
+        return scores, unchecked
 
     def _retrieval_scores(self, puzzle, solution):
         """Score answers by checking if they appear in retrieval results.
@@ -107,24 +136,37 @@ class SemanticVerifier:
             )
 
             # Check if answer is in results and at what rank
-            found = False
+            scores[slot_id] = 0.0
             for i, r in enumerate(results):
                 if r["answer"] == answer:
                     # Score based on rank (1st = 1.0, 50th = 0.02)
                     scores[slot_id] = max(1.0 - (i * 0.02), 0.1)
-                    found = True
                     break
-
-            if not found:
-                scores[slot_id] = 0.0
 
         return scores
 
+    def _record_fatal(self, stop, lock, message):
+        """Remember the first whole-run error and stop remaining checks."""
+        with lock:
+            if not self.last_error:
+                self.last_error = message
+        stop.set()
+
     def _llm_scores(self, puzzle, solution, max_workers):
-        """Score answers by asking Claude to judge clue-answer compatibility."""
+        """Score answers by asking Claude to judge clue-answer compatibility.
+
+        Returns a dict of slot_id to a score in [0, 1], or None when the
+        answer couldn't be checked.
+        """
         scores = {}
+        stop = threading.Event()
+        lock = threading.Lock()
 
         def score_one(slot_id, clue, answer):
+            # After a whole-run error (bad key, no credits), skip the rest.
+            if stop.is_set():
+                return slot_id, None
+
             prompt = f"""You are a crossword puzzle judge. Rate how well this answer fits the clue.
 
 Clue: "{clue}"
@@ -145,11 +187,35 @@ Respond with ONLY a number between 0.0 and 1.0, nothing else."""
                     temperature=0,
                     messages=[{"role": "user", "content": prompt}],
                 )
-                text = response.content[0].text.strip()
-                score = float(text)
-                return slot_id, min(max(score, 0.0), 1.0)
-            except (ValueError, Exception):
-                return slot_id, 0.5  # Default to uncertain
+            except anthropic.AuthenticationError:
+                self._record_fatal(stop, lock, "Anthropic API key was rejected")
+                return slot_id, None
+            except anthropic.PermissionDeniedError as e:
+                self._record_fatal(stop, lock, f"API key lacks access: {e}")
+                return slot_id, None
+            except anthropic.NotFoundError:
+                self._record_fatal(stop, lock, f"model '{self.llm.model}' was not found")
+                return slot_id, None
+            except anthropic.BadRequestError as e:
+                if "credit" in str(e).lower():
+                    self._record_fatal(stop, lock, "Anthropic account is out of credits")
+                return slot_id, None
+            except anthropic.APIError:
+                # Rate limit, timeout or server error after the SDK's retries
+                return slot_id, None
+
+            text = "".join(
+                block.text for block in response.content
+                if getattr(block, "type", "") == "text"
+            )
+            match = _SCORE_RE.search(text)
+            if not match:
+                return slot_id, None
+            try:
+                score = float(match.group())
+            except ValueError:
+                return slot_id, None
+            return slot_id, min(max(score, 0.0), 1.0)
 
         # Run in parallel
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -165,8 +231,9 @@ Respond with ONLY a number between 0.0 and 1.0, nothing else."""
                 try:
                     slot_id, score = future.result()
                     scores[slot_id] = score
-                except Exception:
-                    scores[futures[future]] = 0.5
+                except Exception as e:
+                    print(f"  Verification error for {futures[future]}: {e}")
+                    scores[futures[future]] = None
 
         return scores
 
