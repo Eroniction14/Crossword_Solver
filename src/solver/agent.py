@@ -4,16 +4,33 @@ Crossword solving agent with intelligent strategy selection and parallel LLM cal
 Classifies each clue by type (fill-in-blank, trivia, wordplay, etc.),
 selects the optimal candidate source (retrieval, LLM, or both), and
 solves using multi-pass belief propagation with crossing letter hints.
+
+Important: the solver never reads the answer key (slot.answer) to make a
+decision. Answers are used only for reporting: the per-slot `source` label
+and the accuracy metrics from bp.evaluate(). Stopping and re-query choices
+rely only on crossing conflicts and belief-propagation confidence.
 """
 
 import time
-import re
 from dataclasses import dataclass, field
 from src.solver.puzzle import Puzzle
 from src.retrieval.retriever import Retriever
 from src.llm.generator import LLMGenerator
 from src.solver.belief_propagation import BeliefPropagationSolver
 from src.verification.verifier import SemanticVerifier
+
+try:
+    from config import cfg
+except ImportError:  # e.g. imported without the project root on sys.path
+    cfg = None
+
+
+def _setting(section, key, default):
+    """Read a value from config/default.yaml, falling back to a default."""
+    try:
+        return getattr(getattr(cfg, section), key)
+    except AttributeError:
+        return default
 
 
 @dataclass
@@ -57,15 +74,26 @@ class CrosswordAgent:
         max_passes: Maximum number of re-query passes.
     """
 
+    # Below this belief, a slot counts as weak and is re-queried.
+    WEAK_CONFIDENCE = 0.5
+
     def __init__(self, puzzle: Puzzle, retriever: Retriever,
                  llm: LLMGenerator, max_passes: int = 3):
         self.puzzle = puzzle
         self.retriever = retriever
         self.llm = llm
-        self.verifier = SemanticVerifier(llm=llm, retriever=retriever,confidence_threshold=0.15)
+        self.verifier = SemanticVerifier(llm=llm, retriever=retriever, confidence_threshold=0.15)
         self.max_passes = max_passes
         self.log = []
         self.analyses = {}
+
+        # Settings from config/default.yaml (previously hardcoded)
+        self.top_k = _setting("retrieval", "top_k", 50)
+        self.retrieval_threshold = _setting("retrieval", "confidence_threshold", 0.85)
+        self.num_candidates = _setting("llm", "num_candidates", 10)
+        self.bp_max_iterations = _setting("solver", "bp_max_iterations", 15)
+        self.bp_damping = _setting("solver", "bp_damping", 0.5)
+        self.local_search_steps = _setting("solver", "local_search_steps", 50)
 
     # --- Event logging methods (also used by server for SSE streaming) ---
 
@@ -166,6 +194,23 @@ class CrosswordAgent:
         """Generate a brief explanation of the strategy choice."""
         return f"{clue_type} | {strategy}"
 
+    # --- Belief propagation helpers ---
+
+    def _run_bp(self, candidates):
+        """Run belief propagation and return (bp, solution, conflicts, metrics).
+
+        `metrics` compares against the answer key and is for reporting only;
+        nothing in the solving logic may branch on it.
+        """
+        bp = BeliefPropagationSolver(
+            puzzle=self.puzzle, candidates=candidates,
+            max_iterations=self.bp_max_iterations, damping=self.bp_damping,
+        )
+        solution = bp.solve(verbose=False)
+        conflicts = bp.get_conflicts(solution)
+        metrics = bp.evaluate(solution)
+        return bp, solution, conflicts, metrics
+
     # --- Main solving pipeline ---
 
     def solve(self):
@@ -217,7 +262,7 @@ class CrosswordAgent:
         retrieval_results = {}
         for slot_id, slot in self.puzzle.slots.items():
             retrieval_results[slot_id] = self.retriever.get_candidates(
-                clue=slot.clue, answer_length=slot.length, top_k=50
+                clue=slot.clue, answer_length=slot.length, top_k=self.top_k
             )
             if retrieval_results[slot_id]:
                 top = retrieval_results[slot_id][0]["answer"]
@@ -226,12 +271,11 @@ class CrosswordAgent:
         self._result(f"Retrieval done in {time.time()-t0:.1f}s")
 
         # Upgrade low-confidence retrieval-only slots to also use LLM
-        CONFIDENCE_THRESHOLD = 0.85
         upgraded = 0
         for slot_id, a in self.analyses.items():
             if a.strategy == "retrieval_only":
                 top_score = retrieval_results[slot_id][0]["score"] if retrieval_results[slot_id] else 0
-                if top_score < CONFIDENCE_THRESHOLD:
+                if top_score < self.retrieval_threshold:
                     a.strategy = "both"
                     upgraded += 1
 
@@ -256,7 +300,7 @@ class CrosswordAgent:
                     "slot_id": slot_id,
                     "clue": slot.clue,
                     "answer_length": slot.length,
-                    "num_candidates": 10,
+                    "num_candidates": self.num_candidates,
                 })
 
             completed = [0]
@@ -283,11 +327,12 @@ class CrosswordAgent:
                 top = candidates[slot_id][0]["answer"]
                 self._slot_update(slot_id, top, "merged")
 
-            # Track which source found the correct answer
             analysis = self.analyses[slot_id]
             r_top = r_cands[0]["answer"] if r_cands else ""
             l_top = l_cands[0]["answer"] if l_cands else ""
 
+            # Reporting only: record which source contained the correct answer.
+            # This label never influences solving.
             if slot.answer:
                 r_has = any(c["answer"] == slot.answer for c in r_cands)
                 l_has = any(c["answer"] == slot.answer for c in l_cands)
@@ -304,13 +349,7 @@ class CrosswordAgent:
 
         # Phase 3: Belief propagation
         self._action("Phase 3: Running Belief Propagation...")
-        bp = BeliefPropagationSolver(
-            puzzle=self.puzzle, candidates=candidates,
-            max_iterations=15, damping=0.5,
-        )
-        solution = bp.solve(verbose=False)
-        conflicts = bp.get_conflicts(solution)
-        metrics = bp.evaluate(solution)
+        bp, solution, conflicts, metrics = self._run_bp(candidates)
 
         # Emit corrections and confidence updates from BP
         for slot_id in bp.slot_ids:
@@ -330,19 +369,22 @@ class CrosswordAgent:
         self._result(f"Pass 1: {metrics['word_accuracy']:.1%} words, "
                      f"{len(conflicts)} conflicts")
 
-        if metrics["perfect"]:
-            self._think("Perfect solve on first pass!")
+        # Stop on the solver's own judgment, never on the answer key.
+        if self._is_confident_solve(solution, conflicts, bp):
+            self._think("No conflicts and every slot is confident. Stopping after pass 1.")
             return self._build_result(solution, metrics, 1, start_time)
 
         # Phase 4: Multi-pass re-querying with crossing letter hints
+        passes_used = 1
         for pass_num in range(2, self.max_passes + 1):
-            self._think(f"Phase 4: Analyzing failures, pass {pass_num}...")
+            self._think(f"Phase 4: Analyzing weak spots, pass {pass_num}...")
             weak_slots = self._find_weak_spots(solution, conflicts, bp)
 
             if not weak_slots:
                 self._think("No weak spots. Stopping.")
                 break
 
+            passes_used = pass_num
             self._decision(f"Re-querying {len(weak_slots)} weak slots with "
                           f"crossing letter hints (parallel)...")
 
@@ -358,46 +400,47 @@ class CrosswordAgent:
                     "clue": slot.clue,
                     "answer_length": slot.length,
                     "known_letters": known,
-                    "num_candidates": 10,
+                    "num_candidates": self.num_candidates,
                 })
 
             t0 = time.time()
             improved_count = 0
 
             def on_requery(sid, cands):
+                # Logging only: counts how often a re-query surfaced the
+                # correct answer. It does not change what the solver does.
                 nonlocal improved_count
                 top = ", ".join(c["answer"] for c in cands[:3]) if cands else "none"
                 self._result(f"  {sid}: {top}")
                 slot = self.puzzle.slots.get(sid)
                 if slot and slot.answer and any(c["answer"] == slot.answer for c in cands):
-                    self._result(f"  Found '{slot.answer}'!")
                     improved_count += 1
 
             requery_results = self.llm.get_candidates_batch(
                 batch_requests, callback=on_requery
             )
 
-            self._result(f"Re-queries done in {time.time()-t0:.1f}s, "
-                        f"{improved_count} new correct answers")
+            self._result(f"Re-queries done in {time.time()-t0:.1f}s")
 
             # Merge new candidates and re-run BP
             for slot_id, new_cands in requery_results.items():
                 candidates[slot_id] = self._merge(candidates[slot_id], new_cands)
 
             self._action("Re-running Belief Propagation...")
-            bp = BeliefPropagationSolver(
-                puzzle=self.puzzle, candidates=candidates,
-                max_iterations=15, damping=0.5,
-            )
-            solution = bp.solve(verbose=False)
-            conflicts = bp.get_conflicts(solution)
-            metrics = bp.evaluate(solution)
+            bp, solution, conflicts, metrics = self._run_bp(candidates)
+
+            # Keep per-slot answers and confidence in sync with the new solution
+            for slot_id in bp.slot_ids:
+                if slot_id in self.analyses and len(bp.beliefs[slot_id]) > 0:
+                    self.analyses[slot_id].confidence = float(bp.beliefs[slot_id].max())
+                    self.analyses[slot_id].answer = solution.get(slot_id, "")
 
             self._result(f"Pass {pass_num}: {metrics['word_accuracy']:.1%} words, "
                         f"{len(conflicts)} conflicts")
 
-            if metrics["perfect"]:
-                self._think(f"Perfect solve on pass {pass_num}!")
+            if self._is_confident_solve(solution, conflicts, bp):
+                self._think(f"No conflicts and every slot is confident. "
+                            f"Stopping after pass {pass_num}.")
                 return self._build_result(solution, metrics, pass_num, start_time)
 
         # Phase 5: Local search for remaining conflicts
@@ -406,7 +449,7 @@ class CrosswordAgent:
             solution, conflicts = self._local_search(solution, candidates, bp)
             metrics = bp.evaluate(solution)
 
-        return self._build_result(solution, metrics, self.max_passes, start_time)
+        return self._build_result(solution, metrics, passes_used, start_time)
 
     # --- Helper methods ---
 
@@ -422,19 +465,32 @@ class CrosswordAgent:
         return sorted(merged.values(), key=lambda x: x["score"], reverse=True)
 
     def _find_weak_spots(self, solution, conflicts, bp):
-        """Identify slots that need re-querying: conflicting, wrong, or low-confidence."""
+        """Identify slots to re-query using only solver-side signals:
+        crossing conflicts, empty slots, and low belief. Never the answer key."""
         weak = set()
         for c in conflicts:
             weak.add(c["slot_a"])
             weak.add(c["slot_b"])
-        for sid, ans in solution.items():
-            slot = self.puzzle.slots.get(sid)
-            if slot and slot.answer and ans != slot.answer:
-                weak.add(sid)
         for sid in bp.slot_ids:
-            if len(bp.beliefs[sid]) > 0 and float(bp.beliefs[sid].max()) < 0.5:
+            beliefs = bp.beliefs[sid]
+            if not solution.get(sid) or len(beliefs) == 0:
+                weak.add(sid)
+            elif float(beliefs.max()) < self.WEAK_CONFIDENCE:
                 weak.add(sid)
         return list(weak)
+
+    def _is_confident_solve(self, solution, conflicts, bp):
+        """True when the solver itself believes it is done: no conflicts and
+        every slot filled with belief at or above WEAK_CONFIDENCE."""
+        if conflicts:
+            return False
+        for sid in bp.slot_ids:
+            beliefs = bp.beliefs[sid]
+            if not solution.get(sid) or len(beliefs) == 0:
+                return False
+            if float(beliefs.max()) < self.WEAK_CONFIDENCE:
+                return False
+        return True
 
     def _get_known_letters(self, slot_id, solution):
         """Extract confirmed crossing letters from the current solution."""
@@ -458,7 +514,7 @@ class CrosswordAgent:
         """Greedy local search: swap answers to reduce crossing conflicts."""
         best = dict(solution)
         best_conflicts = bp.get_conflicts(best)
-        for _ in range(50):
+        for _ in range(self.local_search_steps):
             if not best_conflicts: break
             conflict = best_conflicts[0]
             for try_slot in [conflict["slot_a"], conflict["slot_b"]]:

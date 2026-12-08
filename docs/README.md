@@ -1,18 +1,29 @@
 # Crossword Solving Agent
 
-An AI-powered crossword puzzle solver that combines FAISS retrieval, Claude LLM reasoning, and belief propagation to solve NYT crossword puzzles.
+An AI crossword solver that combines FAISS retrieval over 1M historical clue-answer pairs, Claude for clues the dataset can't answer, and loopy belief propagation to make crossing answers agree. It streams its reasoning live to a React UI as it solves.
 
-## Overview
+## Results
 
-This system uses a three-machine architecture to solve crossword puzzles:
+The answer key is used only to score the final grid, never during solving: the solver decides which slots to re-query and when to stop using only crossing conflicts and its own confidence.
 
-1. **The Guesser** — FAISS retrieval over 1M+ clue-answer pairs, plus Claude LLM for novel clues
-2. **The Referee** — Loopy belief propagation propagates letter constraints across crossing slots
-3. **The Fixer** — Multi-pass re-querying with crossing letter hints and local search
+| Puzzle | Size | Words | Letters | Passes | Time |
+|---|---|---|---|---|---|
+| NYT Daily, May 11, 2026 (Monday) | 15×15 | 76/76 | 100% | 2 | 28.5s |
+| NYT Mini, May 7, 2026 | 5×5 | 10/10 | 100% | 1 | 3.9s |
+| NYT Mini, May 12, 2026 | 5×5 | 10/10 | 100% | 2 | 6.3s |
+| NYT Mini, May 13, 2026 (Wednesday) | 5×5 | 10/10 | 100% | 1 | 4.2s |
 
-The intelligent agent classifies each clue by type (fill-in-blank, trivia, wordplay, etc.), selects the optimal solving strategy, and explains its reasoning throughout.
+On the Monday puzzle, pass 1 reached 97.4% of words with 7 crossing conflicts. Pass 2 re-queried only the 9 slots involved in those conflicts, giving Claude the crossing letters as a pattern, and resolved all of them.
 
-## Architecture
+See [Limitations](#limitations) for what these results do and don't show.
+
+## How It Works
+
+The solver runs in three stages:
+
+1. **Guess.** Each clue gets candidate answers from FAISS retrieval over 1M clue-answer pairs, from Claude, or from both.
+2. **Reconcile.** Loopy belief propagation passes letter-level constraints between crossing slots until the grid settles on the most consistent set of answers.
+3. **Fix.** Slots that still conflict, or that the solver isn't confident about, are re-queried with their crossing letters as a pattern, and belief propagation runs again. A final local search swaps answers to clear any remaining conflicts.
 
 ```
 ┌───────────────────────────────────────────────────┐
@@ -28,117 +39,117 @@ The intelligent agent classifies each clue by type (fill-in-blank, trivia, wordp
 └───────────────────────────────────────────────────┘
 ```
 
+### 1. Clue Classification
+
+The agent classifies each clue and picks where its candidates come from:
+
+- **fill_in_blank**, e.g. "A-___ (top-quality)": Claude first
+- **long_phrase**, 11+ letters: Claude first
+- **abbreviation**, e.g. clues marked "Abbr.": retrieval only
+- **foreign**, e.g. "French for...": both sources
+- **wordplay**, e.g. clues ending in "?": both sources
+- **trivia**, e.g. "Capital of...": both sources
+- **definition**, standard clues: retrieval only for 5 letters or fewer, otherwise both
+
+Any retrieval-only clue whose top FAISS match scores below 0.85 is upgraded to use Claude as well.
+
+### 2. Candidate Generation
+
+- **FAISS retrieval:** the clue is embedded with a sentence-transformer (all-MiniLM-L6-v2) and matched by cosine similarity against 1M clue-answer pairs, filtered to the slot's length.
+- **Claude:** prompted with the clue and answer length, returning up to 10 candidates. All Claude calls in a pass run in parallel (10 threads by default).
+- Candidates from both sources are merged, with a small boost to Claude's scores.
+
+### 3. Belief Propagation
+
+- Each slot starts with beliefs over its candidates, from the retrieval and Claude scores.
+- Crossing slots exchange messages about which letters they expect at each shared cell.
+- After a fixed number of iterations (15 by default, with damping), each slot takes its highest-belief candidate.
+
+### 4. Multi-Pass Re-querying
+
+If any crossings conflict, or any slot's confidence is below 0.5:
+
+- Those slots are marked weak.
+- Each weak slot's known letters are taken from its crossing answers.
+- Claude is re-queried with the pattern, for example "8 letters, pattern: _W_N_O_T".
+- Belief propagation re-runs with the expanded candidate lists.
+
+Solving stops when there are no conflicts and every slot is confident, or after `max_passes` passes.
+
+### 5. Semantic Verification
+
+After solving, each answer is checked against its clue using retrieval and Claude, and answers with low scores are flagged in the log.
+
 ## Setup
 
 ### Prerequisites
 
-- Python 3.10+
-- Node.js 18+ (for the web UI)
-- Anthropic API key
+- Python 3.10+ (developed and tested on 3.13)
+- Node.js 18+ for the web UI
+- An Anthropic API key with credits, from [console.anthropic.com](https://console.anthropic.com)
+- About 8 GB of RAM for the active 1M-clue index
 
 ### Installation
 
 ```bash
 # Clone the repository
-git clone <repo-url>
-cd NY-AI-agent
+git clone https://github.com/Eroniction14/Crossword_Solver.git
+cd Crossword_Solver
 
-# Create virtual environment
+# Create and activate a virtual environment
 python -m venv venv
-venv\Scripts\activate  # Windows
-source venv/bin/activate  # macOS/Linux
+venv\Scripts\activate        # Windows
+source venv/bin/activate     # macOS/Linux
 
-# Install dependencies
-pip install -r requirements.txt
+# Install dependencies (requirements-lock.txt pins the exact tested versions)
+pip install -r requirements-lock.txt
 
-# Set up API key
-# Create .env file with: ANTHROPIC_API_KEY=your-key-here
+# Add your API key
+echo ANTHROPIC_API_KEY=your-key-here > .env
+```
 
-# Download the sentence-transformer model locally
-python scripts/11_download_model.py
+On Windows, if your C: drive is short on space, point the Hugging Face cache somewhere else before downloading. The dataset alone is millions of records:
 
-# Download and preprocess data
-python scripts/01_download_data.py
-python scripts/02_preprocess_data.py
+```powershell
+setx HF_HOME "E:\hf-cache"
+$env:HF_HOME = "E:\hf-cache"
+```
 
-# Build the FAISS index (takes ~25 min on CPU)
-python scripts/10_build_1m_index.py
+Then download the model and data and build the index:
+
+```bash
+python scripts/11_download_model.py     # sentence-transformer → models/sentence_transformer
+python scripts/01_download_data.py      # CrosswordQA → data/raw
+python scripts/02_preprocess_data.py    # cleaning and dedup → data/processed
+python scripts/10_build_1m_index.py     # 1M FAISS index → data/indexes/v2 (~25 min on CPU)
 ```
 
 ### Running the Solver (CLI)
 
 ```bash
-python scripts/09_solve_agent.py
+python scripts/09_solve_agent.py    # solve one puzzle with the full reasoning log
+python scripts/12_batch_test.py     # solve every puzzle in puzzles/ and print a results table
 ```
+
+Each solve saves a JSON result to `results/evaluations/`, with per-clue answers, sources, and confidence.
 
 ### Running the Web UI
 
 ```bash
-# Terminal 1: Start the backend
+# Terminal 1: start the backend
 python server.py
 
-# Terminal 2: Start the frontend
+# Terminal 2: start the frontend
 cd crossword-ui
 npm install
 npm start
 ```
 
-Open `http://localhost:3000` in your browser.
+Open `http://localhost:3000`. You can pick a puzzle from `puzzles/` or upload a `.puz` or `.json` file, then watch the agent's reasoning and the grid fill in live.
 
-## Project Structure
+For a single-server setup, run `npm run build` in `crossword-ui/`. `server.py` then serves the built UI at `http://localhost:5000`.
 
-```
-NY-AI agent/
-├── config/
-│   ├── __init__.py          # Config loader
-│   └── default.yaml         # All settings
-├── src/
-│   ├── data/                # Data download and preprocessing
-│   │   ├── download.py      # HuggingFace dataset download
-│   │   └── preprocess.py    # Clue/answer cleaning
-│   ├── retrieval/           # FAISS-based candidate retrieval
-│   │   ├── encoder.py       # Sentence-transformer embeddings
-│   │   ├── index.py         # FAISS index wrapper
-│   │   └── retriever.py     # High-level retrieval interface
-│   ├── llm/                 # Claude API integration
-│   │   └── generator.py     # Parallel candidate generation
-│   ├── solver/              # Core solving components
-│   │   ├── agent.py         # Intelligent solving agent
-│   │   ├── belief_propagation.py  # BP constraint solver
-│   │   ├── puzzle.py        # Data structures
-│   │   ├── grid_analyzer.py # Grid slot/crossing detection
-│   │   ├── json_loader.py   # JSON puzzle parser
-│   │   ├── puz_loader.py    # .puz file parser
-│   │   └── loader.py        # Universal format detector
-│   └── verification/        # Answer validation
-│       └── verifier.py      # Semantic verification
-├── scripts/                 # Pipeline scripts (01-11)
-├── data/
-│   ├── raw/                 # Raw CrosswordQA dataset
-│   ├── processed/           # Cleaned, deduplicated data
-│   └── indexes/             # FAISS indexes (v1: 6.4M, v2: 1M)
-├── models/
-│   └── sentence_transformer/ # Local model files
-├── puzzles/                 # Puzzle JSON files
-├── results/
-│   └── evaluations/         # Saved solve results
-├── tests/                   # Unit tests
-├── crossword-ui/            # React web application
-│   └── src/
-│       ├── CrosswordAgentUI.js
-│       └── components/      # UI components
-├── server.py                # Flask API server
-└── docs/                    # Documentation
-```
-
-## Data Pipeline
-
-```
-01_download_data.py     → data/raw/           (6.8M raw records)
-02_preprocess_data.py   → data/processed/     (5.9M clean, deduplicated)
-04_build_index.py       → data/indexes/v1     (50k FAISS index)
-10_build_1m_index.py    → data/indexes/v2     (1M FAISS index, active)
-```
+The server binds to `127.0.0.1` by default. Don't expose it on a network without adding authentication: every solve spends your Anthropic API credits.
 
 ## Configuration
 
@@ -146,58 +157,69 @@ All settings are in `config/default.yaml`:
 
 ```yaml
 retrieval:
-  index_dir: "data/indexes/v2"
+  index_dir: "data/indexes/v2"          # active 1M-clue index
   model_name: "models/sentence_transformer"
-  confidence_threshold: 0.85
+  top_k: 50                             # candidates retrieved per clue
+  confidence_threshold: 0.85            # below this, retrieval-only clues also query Claude
 
 llm:
   model: "claude-sonnet-4-6"
   temperature: 0
-  max_workers: 10
+  max_tokens: 300
+  num_candidates: 10                    # answers requested per clue
+  max_workers: 10                       # parallel API calls
 
 solver:
   max_passes: 3
   bp_max_iterations: 15
+  bp_damping: 0.5
+  local_search_steps: 50
+
+server:
+  host: "127.0.0.1"
+  port: 5000
 ```
 
-## How It Works
+## Project Structure
 
-### 1. Clue Classification
-
-The agent classifies each clue into categories:
-- **fill_in_blank** — "A-___ (top-quality)" → LLM first
-- **long_phrase** — 11+ letters → LLM first
-- **abbreviation** — "Abbr." indicator → retrieval only
-- **foreign** — "French for..." → both sources
-- **wordplay** — "?" indicator → both sources
-- **definition** — standard clues → retrieval (short) or both (long)
-
-### 2. Candidate Generation
-
-- **FAISS Retrieval**: Encodes the clue with a sentence-transformer, searches 1M clue-answer pairs by vector similarity
-- **Claude LLM**: Prompts Claude with the clue and length constraint, parses response into candidates
-- **Parallel execution**: All LLM calls fire simultaneously (10 threads)
-
-### 3. Belief Propagation
-
-Loopy BP propagates letter-level constraints across all crossing slots:
-- Each slot starts with candidate beliefs from retrieval/LLM scores
-- Slots exchange messages about expected letters at crossings
-- After 15 iterations, pick the highest-belief candidate per slot
-
-### 4. Multi-Pass Re-querying
-
-If conflicts remain after BP:
-- Identify weak slots (low confidence, involved in conflicts)
-- Extract known crossing letters from confident neighbors
-- Re-query Claude with letter hints (e.g., "8 letters, pattern: _W_N_O_T")
-- Re-run BP with expanded candidates
-
-### 5. Semantic Verification
-
-After solving, verify each answer:
-- Check if the answer appears in retrieval results for its clue
-- Flag answers with low verification scores
+```
+Crossword_Solver/
+├── config/
+│   ├── __init__.py              # Config loader
+│   └── default.yaml             # All settings
+├── src/
+│   ├── data/
+│   │   ├── download.py          # Hugging Face dataset download
+│   │   └── preprocess.py        # Clue and answer cleaning
+│   ├── retrieval/
+│   │   ├── encoder.py           # Sentence-transformer embeddings
+│   │   ├── index.py             # FAISS index wrapper
+│   │   └── retriever.py         # Retrieval interface
+│   ├── llm/
+│   │   └── generator.py         # Parallel Claude candidate generation
+│   ├── solver/
+│   │   ├── agent.py             # Solving agent: classification, passes, stopping
+│   │   ├── belief_propagation.py
+│   │   ├── puzzle.py            # Data structures
+│   │   ├── grid_analyzer.py     # Slot and crossing detection
+│   │   ├── json_loader.py       # JSON puzzle parser
+│   │   ├── puz_loader.py        # .puz file parser
+│   │   └── loader.py            # Format detection
+│   └── verification/
+│       └── verifier.py          # Semantic verification
+├── scripts/                     # Pipeline and evaluation scripts (01–12)
+├── data/                        # Dataset and indexes (not in git)
+├── models/                      # Local model files (not in git)
+├── puzzles/                     # Puzzle files
+├── results/evaluations/         # Saved solve results (not in git)
+├── tests/                       # Unit tests
+├── crossword-ui/                # React web app
+│   └── src/
+│       ├── CrosswordAgentUI.js  # Main UI and solve stream handling
+│       └── components/          # Grid, clue panel, log, puzzle selector, stats
+├── server.py                    # Flask API with SSE streaming
+└── docs/
+```
 
 ## Testing
 
@@ -205,24 +227,35 @@ After solving, verify each answer:
 python -m pytest tests/ -v
 ```
 
+The 31 unit tests cover preprocessing, puzzle structures, grid analysis, puzzle loading, and belief propagation. The retrieval and Claude stages are exercised by the CLI and batch scripts rather than unit tests.
+
+## Limitations
+
+- **Small evaluation set.** The results above cover one Monday 15×15 and three 5×5 minis. Monday is the easiest weekday, and accuracy on Thursday-to-Saturday puzzles, with heavier wordplay, hasn't been measured yet.
+- **Possible training-data overlap.** If a puzzle appears in Claude's training data, part of its accuracy may come from recall rather than solving. Puzzles published after the model's training cutoff give the cleanest test.
+- **Short clues can miss Claude.** Short definition clues go to retrieval only unless FAISS's top match scores below 0.85. When FAISS is confident about a stale answer, a newer name like a recent company or product may never be proposed. In an earlier run, the May 13 mini failed this way on two clues.
+- **Overconfident beliefs.** Belief propagation often assigns near-1.0 confidence even to wrong answers when they fit their crossings, so conflicts do most of the work of finding mistakes.
+- **Re-query hints can include wrong letters.** Crossing-letter patterns are taken from neighboring answers even when those answers are themselves uncertain.
+
 ## Technologies
 
-- **Python 3.13** — Core solver
-- **FAISS** — Vector similarity search
-- **Sentence-Transformers** — Clue embedding (all-MiniLM-L6-v2)
-- **Anthropic Claude API** — LLM reasoning
-- **Flask** — API server with SSE streaming
-- **React** — Web UI with real-time visualization
-- **NumPy** — Belief propagation math
+- **Python 3.13** for the solver
+- **FAISS** for vector similarity search
+- **Sentence-Transformers** (all-MiniLM-L6-v2) for clue embeddings
+- **Anthropic Claude API** for candidate generation, re-queries, and verification
+- **NumPy** for belief propagation
+- **Flask** for the API server with server-sent events
+- **React** for the live solving UI
 
 ## Dataset
 
-CrosswordQA from HuggingFace (`albertxu/CrosswordQA`):
-- 6.4M+ clue-answer pairs from historical crossword puzzles
-- Preprocessed to 5.9M unique records after deduplication
-- 1M subset used for the active FAISS index
+CrosswordQA from Hugging Face (`albertxu/CrosswordQA`):
+
+- 6.4M+ clue-answer pairs from historical crosswords
+- 5.9M unique records after cleaning and deduplication
+- A 1M-record subset is used for the active FAISS index
 
 ## References
 
-- Berkeley Crossword Solver (BCS): [arxiv.org/abs/2205.09665](https://arxiv.org/abs/2205.09665)
-- CrosswordQA Dataset: [huggingface.co/datasets/albertxu/CrosswordQA](https://huggingface.co/datasets/albertxu/CrosswordQA)
+- Berkeley Crossword Solver: [arxiv.org/abs/2205.09665](https://arxiv.org/abs/2205.09665)
+- CrosswordQA dataset: [huggingface.co/datasets/albertxu/CrosswordQA](https://huggingface.co/datasets/albertxu/CrosswordQA)

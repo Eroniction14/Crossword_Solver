@@ -7,22 +7,30 @@ No need for separate React dev server in production.
 Development:
     python server.py
 
-Production:
+Production (local machine only):
     pip install gunicorn
-    gunicorn -w 1 --threads 4 -b 0.0.0.0:5000 server:app
+    gunicorn -w 1 --threads 4 -b 127.0.0.1:5000 server:app
+
+Do not bind to 0.0.0.0 without adding authentication: the /api/solve
+endpoint spends Anthropic API credits for whoever calls it.
 """
 
 import sys
 import os
 import json
-import time
+import tempfile
 import threading
 import queue
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BASE_DIR)
+# All relative paths in config/default.yaml are relative to the project root,
+# so make that the working directory no matter where the server is started from.
+os.chdir(BASE_DIR)
 
 from flask import Flask, request, jsonify, Response, send_from_directory
 from flask_cors import CORS
+from werkzeug.utils import secure_filename
 
 from config import cfg
 from src.solver.loader import load_puzzle
@@ -30,12 +38,21 @@ from src.retrieval.retriever import Retriever
 from src.llm.generator import LLMGenerator
 from src.solver.agent import CrosswordAgent
 
+ALLOWED_EXTENSIONS = {".json", ".puz"}
+SOLVE_EVENT_TIMEOUT = 300  # seconds to wait for the next solver event
+
+PUZZLES_DIR = os.path.join(BASE_DIR, cfg.paths.puzzles_dir)
+os.makedirs(PUZZLES_DIR, exist_ok=True)
+
 # Serve React build if it exists
-REACT_BUILD = os.path.join(os.path.dirname(__file__), "crossword-ui", "build")
+REACT_BUILD = os.path.join(BASE_DIR, "crossword-ui", "build")
 HAS_BUILD = os.path.exists(REACT_BUILD)
 
 app = Flask(__name__, static_folder=REACT_BUILD if HAS_BUILD else None)
-CORS(app)
+app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024  # 5 MB upload limit
+
+# Only the local React dev server may call the API from another origin.
+CORS(app, origins=["http://localhost:3000", "http://127.0.0.1:3000"])
 
 # Load heavy components once at startup
 print(f"Loading retriever from {cfg.retrieval.index_dir}...")
@@ -48,6 +65,23 @@ if HAS_BUILD:
 else:
     print("No React build found. Run 'npm run build' in crossword-ui/ for production mode.")
     print("Using React dev server at localhost:3000 for development.")
+
+
+# === Helpers ===
+
+def safe_puzzle_path(filename):
+    """
+    Return the full path for a puzzle file, or None if the name is unsafe.
+
+    Rejects names containing path separators or '..' (including Windows
+    backslashes, which Flask's URL converter does not block) and names
+    with an unsupported extension.
+    """
+    if not filename or secure_filename(filename) != filename:
+        return None
+    if os.path.splitext(filename)[1].lower() not in ALLOWED_EXTENSIONS:
+        return None
+    return os.path.join(PUZZLES_DIR, filename)
 
 
 # === React frontend routes ===
@@ -78,26 +112,34 @@ def serve_static(path):
 
 @app.route("/api/puzzles", methods=["GET"])
 def list_puzzles():
-    """List available puzzle files."""
-    puzzle_dir = cfg.paths.puzzles_dir
-    if not os.path.exists(puzzle_dir):
-        return jsonify([])
-
+    """List available puzzle files (.json and .puz)."""
     puzzles = []
-    for f in os.listdir(puzzle_dir):
-        if f.endswith(".json"):
-            path = os.path.join(puzzle_dir, f)
-            try:
-                with open(path) as fh:
+    for f in sorted(os.listdir(PUZZLES_DIR)):
+        ext = os.path.splitext(f)[1].lower()
+        if ext not in ALLOWED_EXTENSIONS:
+            continue
+        path = os.path.join(PUZZLES_DIR, f)
+        try:
+            if ext == ".json":
+                with open(path, encoding="utf-8") as fh:
                     data = json.load(fh)
+                grid = data.get("grid", [])
                 puzzles.append({
                     "filename": f,
                     "title": data.get("title", f),
-                    "rows": len(data.get("grid", [])),
-                    "cols": len(data.get("grid", [[]])[0]) if data.get("grid") else 0,
+                    "rows": len(grid),
+                    "cols": len(grid[0]) if grid else 0,
                 })
-            except Exception:
-                pass
+            else:
+                puzzle = load_puzzle(path)
+                puzzles.append({
+                    "filename": f,
+                    "title": puzzle.title or f,
+                    "rows": puzzle.rows,
+                    "cols": puzzle.cols,
+                })
+        except Exception as e:
+            print(f"Skipping unreadable puzzle {f}: {e}")
 
     return jsonify(puzzles)
 
@@ -105,11 +147,16 @@ def list_puzzles():
 @app.route("/api/puzzle/<filename>", methods=["GET"])
 def get_puzzle(filename):
     """Load a specific puzzle file."""
-    path = os.path.join(cfg.paths.puzzles_dir, filename)
+    path = safe_puzzle_path(filename)
+    if path is None:
+        return jsonify({"error": "Invalid puzzle filename"}), 400
     if not os.path.exists(path):
         return jsonify({"error": "Puzzle not found"}), 404
 
-    puzzle = load_puzzle(path)
+    try:
+        puzzle = load_puzzle(path)
+    except Exception as e:
+        return jsonify({"error": f"Failed to parse puzzle: {e}"}), 400
 
     slots = {}
     for slot_id, slot in puzzle.slots.items():
@@ -139,36 +186,47 @@ def upload_puzzle():
         return jsonify({"error": "No file uploaded"}), 400
 
     file = request.files["file"]
-    filename = file.filename
+    filename = secure_filename(file.filename or "")
+    save_path = safe_puzzle_path(filename)
+    if save_path is None:
+        return jsonify({"error": "Filename must end in .json or .puz"}), 400
 
-    if not filename:
-        return jsonify({"error": "No filename"}), 400
-
-    save_path = os.path.join(cfg.paths.puzzles_dir, filename)
-    file.save(save_path)
+    # Save to a temp file first so a bad upload never overwrites
+    # (or deletes) an existing puzzle with the same name.
+    ext = os.path.splitext(filename)[1]
+    fd, tmp_path = tempfile.mkstemp(suffix=ext, dir=PUZZLES_DIR)
+    os.close(fd)
 
     try:
-        puzzle = load_puzzle(save_path)
-        return jsonify({
-            "filename": filename,
-            "title": puzzle.title,
-            "rows": puzzle.rows,
-            "cols": puzzle.cols,
-            "slots": len(puzzle.slots),
-        })
+        file.save(tmp_path)
+        puzzle = load_puzzle(tmp_path)
     except Exception as e:
-        os.remove(save_path)
-        return jsonify({"error": f"Failed to parse: {str(e)}"}), 400
+        os.remove(tmp_path)
+        return jsonify({"error": f"Failed to parse: {e}"}), 400
+
+    os.replace(tmp_path, save_path)
+    return jsonify({
+        "filename": filename,
+        "title": puzzle.title,
+        "rows": puzzle.rows,
+        "cols": puzzle.cols,
+        "slots": len(puzzle.slots),
+    })
 
 
 @app.route("/api/solve/<filename>", methods=["GET"])
 def solve_puzzle(filename):
     """Solve a puzzle and stream the agent's thinking as SSE."""
-    path = os.path.join(cfg.paths.puzzles_dir, filename)
+    path = safe_puzzle_path(filename)
+    if path is None:
+        return jsonify({"error": "Invalid puzzle filename"}), 400
     if not os.path.exists(path):
         return jsonify({"error": "Puzzle not found"}), 404
 
-    puzzle = load_puzzle(path)
+    try:
+        puzzle = load_puzzle(path)
+    except Exception as e:
+        return jsonify({"error": f"Failed to parse puzzle: {e}"}), 400
 
     def generate():
         agent = CrosswordAgent(
@@ -247,20 +305,33 @@ def solve_puzzle(filename):
         result_holder = [None]
 
         def run_solver():
-            result_holder[0] = agent.solve()
-            event_queue.put(None)
+            # Always signal the stream to end, even if the solver crashes,
+            # and tell the client what went wrong instead of hanging.
+            try:
+                result_holder[0] = agent.solve()
+            except Exception as e:
+                print(f"Solver error on {filename}: {e}")
+                event_queue.put({"type": "error", "message": f"Solver failed: {e}"})
+            finally:
+                event_queue.put(None)
 
-        thread = threading.Thread(target=run_solver)
+        thread = threading.Thread(target=run_solver, daemon=True)
         thread.start()
 
+        timed_out = False
         while True:
             try:
-                event = event_queue.get(timeout=300)
-                if event is None:
-                    break
-                yield f"data: {json.dumps(event)}\n\n"
+                event = event_queue.get(timeout=SOLVE_EVENT_TIMEOUT)
             except queue.Empty:
+                timed_out = True
+                yield "data: " + json.dumps({
+                    "type": "error",
+                    "message": f"No progress from the solver for {SOLVE_EVENT_TIMEOUT} seconds; stopping the stream.",
+                }) + "\n\n"
                 break
+            if event is None:
+                break
+            yield f"data: {json.dumps(event)}\n\n"
 
         if result_holder[0]:
             result = result_holder[0]
@@ -283,7 +354,8 @@ def solve_puzzle(filename):
             }
             yield f"data: {json.dumps(final)}\n\n"
 
-        thread.join()
+        if not timed_out:
+            thread.join()
 
     return Response(
         generate(),
@@ -312,8 +384,9 @@ if __name__ == "__main__":
     if HAS_BUILD:
         print(f"Open http://localhost:{port} in your browser")
     else:
-        print(f"API only. Start React dev server separately: cd crossword-ui && npm start")
+        print("API only. Start React dev server separately: cd crossword-ui && npm start")
     app.run(
+        host=cfg.server.host,
         debug=debug,
         port=port,
         threaded=True,

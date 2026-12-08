@@ -13,17 +13,22 @@ puzpy>=0.2.5
 # Config
 pyyaml>=6.0
 
+# Web server
+flask>=3.0.0
+flask-cors>=4.0.0
+
+# LLM API (required: src/llm/generator.py imports it)
+anthropic>=0.18.0
+python-dotenv>=1.0.0
+
 # Utilities
 tqdm>=4.65.0
 rich>=13.0.0          # Pretty terminal output
 
-# LLM APIs (uncomment when needed)
-# anthropic>=0.18.0
-# openai>=1.0.0
-
 # Testing
 pytest>=7.0.0
 
-# Notebooks (uncomment when needed)
+# Optional (uncomment when needed)
+# openai>=1.0.0
 # jupyter>=1.0.0
-# matplotlib>=3.7.0
+# matplotlib>=3.7.0python-dotenv>=1.0.0

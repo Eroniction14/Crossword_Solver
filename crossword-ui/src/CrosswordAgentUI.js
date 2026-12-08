@@ -6,7 +6,7 @@ import StatsBar from "./components/StatsBar";
 import LogEntry from "./components/LogEntry";
 import PuzzleSelector from "./components/PuzzleSelector";
 
-const API = window.location.hostname === "localhost" && window.location.port === "3000"
+const API = window.location.port === "3000"
   ? "http://localhost:5000/api"
   : "/api";
 
@@ -30,6 +30,7 @@ export default function CrosswordAgentUI() {
   const [phase, setPhase] = useState("");
   const [finalResult, setFinalResult] = useState(null);
   const [theme, setTheme] = useState("dark");
+  const [error, setError] = useState("");
   const logRef = useRef(null);
   const timerRef = useRef(null);
   const esRef = useRef(null);
@@ -40,6 +41,13 @@ export default function CrosswordAgentUI() {
     if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
   }, [logEntries]);
 
+  useEffect(() => {
+    return () => {
+      if (esRef.current) esRef.current.close();
+      clearInterval(timerRef.current);
+    };
+  }, []);
+
   const loadPuzzle = async (filename, customData) => {
     if (customData) {
       const rows = customData.grid.length;
@@ -47,15 +55,24 @@ export default function CrosswordAgentUI() {
       setPuzzle({ ...customData, rows, cols, slots: customData.slots || {}, crossings: 0 });
       setPuzzleFile(null);
     } else {
-      const res = await fetch(`${API}/puzzle/${filename}`);
-      const data = await res.json();
-      setPuzzle(data);
-      setPuzzleFile(filename);
+      try {
+        const res = await fetch(`${API}/puzzle/${encodeURIComponent(filename)}`);
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data || data.error) {
+          throw new Error((data && data.error) || `Server returned ${res.status}`);
+        }
+        setPuzzle(data);
+        setPuzzleFile(filename);
+      } catch (err) {
+        setError(`Could not load puzzle: ${err.message}`);
+        return;
+      }
     }
     resetState();
   };
 
   const resetState = () => {
+    setError("");
     setIsDone(false);
     setLogEntries([]);
     setFilledCells({});
@@ -96,7 +113,7 @@ export default function CrosswordAgentUI() {
   }, [puzzle]);
 
   const startSolving = () => {
-    if (!puzzleFile) return;
+    if (!puzzleFile || isRunning) return;
     setIsRunning(true);
     resetState();
 
@@ -105,12 +122,22 @@ export default function CrosswordAgentUI() {
       setElapsed(((Date.now() - startTime) / 1000).toFixed(1));
     }, 100);
 
-    const es = new EventSource(`${API}/solve/${puzzleFile}`);
+    if (esRef.current) esRef.current.close();
+    const es = new EventSource(`${API}/solve/${encodeURIComponent(puzzleFile)}`);
     esRef.current = es;
-    
 
     es.onmessage = (event) => {
-      const data = JSON.parse(event.data);
+      let data;
+      try { data = JSON.parse(event.data); } catch { return; }
+
+      if (data.type === "error") {
+        es.close();
+        clearInterval(timerRef.current);
+        setIsRunning(false);
+        setPhase("Error");
+        setError(data.message || "Solver failed.");
+        return;
+      }
 
       if (data.type === "final") {
         clearInterval(timerRef.current);
@@ -203,6 +230,7 @@ export default function CrosswordAgentUI() {
       es.close();
       setIsRunning(false);
       clearInterval(timerRef.current);
+      setError("Lost connection to the server. Check that python server.py is still running.");
     };
   };
 
@@ -287,6 +315,11 @@ export default function CrosswordAgentUI() {
           border: `1px solid ${t.border}`, maxWidth: 700, margin: "0 auto",
         }}>
           <PuzzleSelector onSelect={loadPuzzle} theme={theme} />
+          {error && (
+            <div style={{ color: t.red, fontFamily: "monospace", fontSize: 12, marginTop: 10 }}>
+              {error}
+            </div>
+          )}
         </div>
       )}
 
@@ -336,6 +369,17 @@ export default function CrosswordAgentUI() {
                   }}>● Agent is solving...</div>
                 )}
               </div>
+
+              {error && (
+                <div style={{
+                  padding: 10, borderRadius: 8, fontFamily: "monospace", fontSize: 11,
+                  color: t.red, border: `1px solid ${t.red}`,
+                  background: theme === "dark" ? "#1c1917" : "#fef2f2",
+                  maxWidth: 400,
+                }}>
+                  {error}
+                </div>
+              )}
 
               {finalResult && (
                 <div style={{
