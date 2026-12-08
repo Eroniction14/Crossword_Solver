@@ -5,7 +5,7 @@ Runs the agent on every puzzle in the puzzles/ folder and
 saves results to results/evaluations/.
 
 Run from project root:
-    python scripts/12_batch_test.py
+    python scripts/batch_test.py
 """
 
 import sys
@@ -16,7 +16,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from config import cfg
-from results import save_result, print_summary
+from src.results import save_result, print_summary
 from src.solver.loader import load_puzzle
 from src.retrieval.retriever import Retriever
 from src.llm.generator import LLMGenerator

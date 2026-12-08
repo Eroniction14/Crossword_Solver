@@ -4,7 +4,7 @@ Script 10: Build a 1M subset index from the existing 6.4M metadata.
 Runs on laptop CPU in ~20 minutes. Result fits in 8GB RAM.
 
 Run from project root:
-    python scripts/10_build_1m_index.py
+    python scripts/build_index.py
 """
 
 import sys

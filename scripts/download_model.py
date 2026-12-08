@@ -6,7 +6,7 @@ exactly where the model lives instead of relying on HuggingFace's
 hidden cache directory.
 
 Run once:
-    python scripts/11_download_model.py
+    python scripts/download_model.py
 """
 
 import os

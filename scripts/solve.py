@@ -5,7 +5,7 @@ Uses config/default.yaml for settings.
 Saves results to results/evaluations/.
 
 Run from project root:
-    python scripts/09_solve_agent.py
+    python scripts/solve.py
 """
 
 import sys
@@ -14,7 +14,7 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from config import cfg
-from results import save_result, print_summary
+from src.results import save_result, print_summary
 from src.solver.loader import load_puzzle
 from src.retrieval.retriever import Retriever
 from src.llm.generator import LLMGenerator

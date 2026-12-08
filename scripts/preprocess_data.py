@@ -7,7 +7,7 @@ Data pipeline:
     data/raw/ → preprocess → data/processed/ → build_index → data/indexes/
 
 Run from project root:
-    python scripts/02_preprocess_data.py
+    python scripts/preprocess_data.py
 """
 
 import sys

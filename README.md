@@ -118,17 +118,17 @@ $env:HF_HOME = "E:\hf-cache"
 Then download the model and data and build the index:
 
 ```bash
-python scripts/11_download_model.py     # sentence-transformer → models/sentence_transformer
-python scripts/01_download_data.py      # CrosswordQA → data/raw
-python scripts/02_preprocess_data.py    # cleaning and dedup → data/processed
-python scripts/10_build_1m_index.py     # 1M FAISS index → data/indexes/v2 (~25 min on CPU)
+python scripts/download_model.py     # sentence-transformer → models/sentence_transformer
+python scripts/download_data.py      # CrosswordQA → data/raw
+python scripts/preprocess_data.py    # cleaning and dedup → data/processed
+python scripts/build_index.py     # 1M FAISS index → data/indexes/v2 (~25 min on CPU)
 ```
 
 ### Running the Solver (CLI)
 
 ```bash
-python scripts/09_solve_agent.py    # solve one puzzle with the full reasoning log
-python scripts/12_batch_test.py     # solve every puzzle in puzzles/ and print a results table
+python scripts/solve.py    # solve one puzzle with the full reasoning log
+python scripts/batch_test.py     # solve every puzzle in puzzles/ and print a results table
 ```
 
 Each solve saves a JSON result to `results/evaluations/`, with per-clue answers, sources, and confidence.
@@ -196,7 +196,8 @@ Crossword_Solver/
 │   │   ├── index.py             # FAISS index wrapper
 │   │   └── retriever.py         # Retrieval interface
 │   ├── llm/
-│   │   └── generator.py         # Parallel Claude candidate generation
+│   │   ├── generator.py         # Parallel Claude candidate generation
+│   │   └── verifier.py          # Semantic verification of final answers
 │   ├── solver/
 │   │   ├── agent.py             # Solving agent: classification, passes, stopping
 │   │   ├── belief_propagation.py
@@ -205,9 +206,14 @@ Crossword_Solver/
 │   │   ├── json_loader.py       # JSON puzzle parser
 │   │   ├── puz_loader.py        # .puz file parser
 │   │   └── loader.py            # Format detection
-│   └── verification/
-│       └── verifier.py          # Semantic verification
-├── scripts/                     # Pipeline and evaluation scripts (01–12)
+│   └── results.py               # Saves solve results and prints summaries
+├── scripts/
+│   ├── download_model.py        # Setup: sentence-transformer model
+│   ├── download_data.py         # Setup: CrosswordQA dataset
+│   ├── preprocess_data.py       # Setup: cleaning and dedup
+│   ├── build_index.py           # Setup: 1M-clue FAISS index
+│   ├── solve.py                 # Solve one puzzle with the full log
+│   └── batch_test.py            # Solve every puzzle and print a results table
 ├── data/                        # Dataset and indexes (not in git)
 ├── models/                      # Local model files (not in git)
 ├── puzzles/                     # Puzzle files
@@ -217,8 +223,8 @@ Crossword_Solver/
 │   └── src/
 │       ├── CrosswordAgentUI.js  # Main UI and solve stream handling
 │       └── components/          # Grid, clue panel, log, puzzle selector, stats
-├── server.py                    # Flask API with SSE streaming
-└── docs/
+├── docs/api.md                  # Server API reference
+└── server.py                    # Flask API with SSE streaming
 ```
 
 ## Testing
@@ -227,7 +233,7 @@ Crossword_Solver/
 python -m pytest tests/ -v
 ```
 
-The 31 unit tests cover preprocessing, puzzle structures, grid analysis, puzzle loading, and belief propagation. The retrieval and Claude stages are exercised by the CLI and batch scripts rather than unit tests.
+The 36 unit tests cover preprocessing, puzzle structures, grid analysis, puzzle loading, belief propagation, and answer verification. The retrieval and Claude stages are exercised by the CLI and batch scripts rather than unit tests.
 
 ## Limitations
 

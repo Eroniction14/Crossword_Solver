@@ -2,7 +2,7 @@
 Script 01: Download the CrosswordQA dataset.
 
 Run from the project root:
-    python scripts/01_download_data.py
+    python scripts/download_data.py
 """
 
 import sys
@@ -37,7 +37,7 @@ def main():
         print()
 
     print("Data downloaded and cached. You won't need to download again.")
-    print("Next: python scripts/02_preprocess_data.py")
+    print("Next: python scripts/preprocess_data.py")
 
 
 if __name__ == "__main__":

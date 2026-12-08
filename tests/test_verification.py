@@ -12,7 +12,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.solver.puzzle import Puzzle, Slot, Crossing
-from src.verification.verifier import SemanticVerifier
+from src.llm.verifier import SemanticVerifier
 
 
 def make_test_puzzle():

@@ -17,7 +17,7 @@ from src.solver.puzzle import Puzzle
 from src.retrieval.retriever import Retriever
 from src.llm.generator import LLMGenerator
 from src.solver.belief_propagation import BeliefPropagationSolver
-from src.verification.verifier import SemanticVerifier
+from src.llm.verifier import SemanticVerifier
 
 try:
     from config import cfg
